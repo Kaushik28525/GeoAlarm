@@ -84,7 +84,14 @@ export default function JourneyScreen() {
     setMapWasTapped(false);
     try {
       const response = await fetch(
-        `https://photon.komoot.io/api/?q=${encodeURIComponent(query)}&limit=10&lang=en`,
+        `https://photon.komoot.io/api/?q=${encodeURIComponent(query)}&limit=10&lang=en&countrycode=IN`,
+        {
+          headers: {
+            Accept: "application/json",
+            "User-Agent":
+              "GeoAlarm/1.0 (https://github.com/Kaushik28525/GeoAlarm)",
+          },
+        },
       );
       if (!response.ok)
         throw new Error(`Search failed: HTTP ${response.status}`);

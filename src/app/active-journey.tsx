@@ -1,19 +1,56 @@
+import { useAudioPlayer } from "expo-audio";
 import * as Location from "expo-location";
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  Linking,
   ScrollView,
   StyleSheet,
   Text,
   TouchableOpacity,
   useColorScheme,
-  View,
   Vibration,
+  View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import TravelMap from "../components/travel-map.native";
+
+type TrackingMode = "gps" | "network" | "auto";
+const TRACKING_MODES: {
+  value: TrackingMode;
+  label: string;
+  description: string;
+}[] = [
+  {
+    value: "gps",
+    label: "GPS preferred",
+    description: "Prioritize precise location",
+  },
+  {
+    value: "network",
+    label: "Network preferred",
+    description: "Approximate, lower-accuracy location",
+  },
+  {
+    value: "auto",
+    label: "Hybrid (Auto)",
+    description: "Balanced location accuracy",
+  },
+];
+const MAX_FIX_AGE_MS = 60_000;
+const MAX_ACCURACY_BUFFER_KM = 1;
+
+function requestedAccuracy(mode: TrackingMode): Location.Accuracy {
+  if (mode === "gps") return Location.Accuracy.High;
+  if (mode === "network") return Location.Accuracy.Low;
+  return Location.Accuracy.Balanced;
+}
+
+function parseMode(value: string): TrackingMode {
+  return value === "gps" || value === "network" ? value : "auto";
+}
 
 type GPSPoint = {
   latitude: number;
@@ -54,8 +91,8 @@ export default function ActiveJourneyScreen() {
         text: "#f8fafc",
         muted: "#a0a9b8",
         border: "#303948",
-        primary: "#6ea8fe",
-        selected: "#19365b",
+        primary: "#A994FF",
+        selected: "#3C2B75",
         danger: "#ffb4ab",
         dangerBg: "#402523",
       }
@@ -66,8 +103,8 @@ export default function ActiveJourneyScreen() {
         text: "#172033",
         muted: "#687386",
         border: "#e1e7f0",
-        primary: "#2563eb",
-        selected: "#e8f1ff",
+        primary: "#6544D9",
+        selected: "#EDE7FF",
         danger: "#b42318",
         dangerBg: "#fff0ee",
       };
@@ -80,6 +117,7 @@ export default function ActiveJourneyScreen() {
     latitude?: string | string[];
     longitude?: string | string[];
     displayName?: string | string[];
+    trackingMode?: string | string[];
   }>();
 
   const destination = getParam(p.destination) || "Your destination";
@@ -97,126 +135,220 @@ export default function ActiveJourneyScreen() {
     Math.abs(lat) <= 90 &&
     Math.abs(lon) <= 180;
 
-  const [current, setCurrent] = useState<GPSPoint | null>(null);
-  const [distance, setDistance] = useState<number | null>(null);
-  const [speedKmh, setSpeedKmh] = useState<number | null>(null);
-  const [accuracyMeters, setAccuracyMeters] = useState<number | null>(null);
+  const [trackingMode, setTrackingMode] = useState<TrackingMode>(() =>
+    parseMode(getParam(p.trackingMode)),
+  );
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [road, setRoad] = useState<{
+    km: number;
+    minutes: number;
+    origin: GPSPoint;
+    timestamp: number;
+  } | null>(null);
+  const [roadLoading, setRoadLoading] = useState(false);
+  const [roadError, setRoadError] = useState("");
+  const roadRequest = useRef<AbortController | null>(null);
+  const lastRoadRequest = useRef(0);
+  useEffect(() => () => roadRequest.current?.abort(), []);
+  const [fix, setFix] = useState<Location.LocationObject | null>(null);
+  const [now, setNow] = useState(Date.now);
   const [message, setMessage] = useState("Getting your current location...");
-  const [tracking, setTracking] = useState(true);
+  const [tracking, setTracking] = useState(false);
   const [alarmActive, setAlarmActive] = useState(false);
+  const alarmPlayer = useAudioPlayer(require("../../assets/geoalarm-tone.wav"));
   const [arrivalAlertShown, setArrivalAlertShown] = useState(false);
   const [alertMessage, setAlertMessage] = useState("");
 
-  // Save coordinates, speed and accuracy from a location reading.
-  function updateLocation(position: Location.LocationObject) {
-    setCurrent({
-      latitude: position.coords.latitude,
-      longitude: position.coords.longitude,
-    });
+  // A timer marks old fixes as stale even if the watcher stops receiving updates.
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 5000);
+    return () => clearInterval(timer);
+  }, []);
 
-    const speed = position.coords.speed;
-
-    setSpeedKmh(speed !== null && speed >= 0 ? speed * 3.6 : null);
-
-    setAccuracyMeters(position.coords.accuracy);
-  }
-
-  // Get the first location and continue watching for updates.
+  // Restart only the location subscription when a tracking preference changes.
+  // Keep the destination, alarm state and selected alert time untouched.
   useEffect(() => {
     let mounted = true;
     let sub: Location.LocationSubscription | null = null;
+    setFix(null);
+    setTracking(false);
+    setMessage("Waiting for a fresh location update...");
 
     async function track() {
       try {
-        const permission = await Location.requestForegroundPermissionsAsync();
-
-        if (!permission.granted) {
-          if (mounted) {
-            setTracking(false);
-            setMessage("Allow location access to track your journey.");
-          }
-          return;
-        }
-
         if (!hasCoords) {
-          if (mounted) {
-            setTracking(false);
+          if (mounted)
             setMessage(
               "Destination coordinates are missing. Select your destination again.",
             );
-          }
           return;
         }
-
-        const first = await Location.getCurrentPositionAsync({
-          accuracy: Location.Accuracy.Balanced,
-        });
-
+        const permission = await Location.requestForegroundPermissionsAsync();
         if (!mounted) return;
-
-        updateLocation(first);
-        setMessage("Your location is updating");
-
-        sub = await Location.watchPositionAsync(
-          {
-            accuracy: Location.Accuracy.Balanced,
-            timeInterval: 5000,
-            distanceInterval: 10,
-          },
+        if (!permission.granted) {
+          setMessage("Allow location access to track your journey.");
+          return;
+        }
+        const options: Location.LocationOptions = {
+          accuracy: requestedAccuracy(trackingMode),
+          timeInterval: 5000,
+          distanceInterval: 0,
+          mayShowUserSettingsDialog: true,
+        };
+        const subscription = await Location.watchPositionAsync(
+          options,
           (position) => {
             if (!mounted) return;
-
-            updateLocation(position);
+            const { latitude, longitude } = position.coords;
+            const receivedAt = Date.now();
+            if (
+              !Number.isFinite(latitude) ||
+              !Number.isFinite(longitude) ||
+              Math.abs(latitude) > 90 ||
+              Math.abs(longitude) > 180 ||
+              !Number.isFinite(position.timestamp) ||
+              receivedAt - position.timestamp > MAX_FIX_AGE_MS
+            )
+              return;
+            setFix((previous) =>
+              !previous || position.timestamp >= previous.timestamp
+                ? position
+                : previous,
+            );
+            setNow(receivedAt);
+            setTracking(true);
             setMessage("Your location is updating");
           },
+          (reason) => {
+            if (!mounted) return;
+            setTracking(false);
+            setMessage(
+              `Location updates unavailable: ${reason}. Tap Refresh location to retry.`,
+            );
+          },
         );
-
-        if (mounted) setTracking(true);
+        // Handle a mode change/unmount while the native subscription is starting.
+        if (!mounted) subscription.remove();
+        else sub = subscription;
       } catch (error) {
         console.error("Location tracking error:", error);
-
         if (mounted) {
           setTracking(false);
           setMessage(
-            "Couldn't get your location. Check location settings and try again.",
+            "Couldn't get your location. Check location settings and tap Refresh location.",
           );
         }
       }
     }
 
-    track();
-
+    void track();
     return () => {
       mounted = false;
       sub?.remove();
     };
-  }, [hasCoords]);
+  }, [hasCoords, trackingMode, refreshKey]);
 
-  // Calculate the straight-line distance to the destination.
-  useEffect(() => {
-    if (!current || !hasCoords) {
-      setDistance(null);
-      return;
-    }
-
-    setDistance(
-      calculateDistanceKm(current, {
-        latitude: lat,
-        longitude: lon,
-      }),
-    );
-  }, [current, hasCoords, lat, lon]);
-
-  // Rough estimate based on a fixed 25 km/h average.
-  const eta = distance === null ? null : Math.round((distance / 25) * 60);
-
-  // Estimate the alert radius using the reported speed.
-  // If speed is unavailable or zero, show that a radius cannot
-  // yet be calculated reliably.
-
+  const current = fix?.coords ?? null;
+  const freshFix = fix !== null && now - fix.timestamp <= MAX_FIX_AGE_MS;
+  const distance =
+    current && hasCoords && freshFix && tracking
+      ? calculateDistanceKm(current, { latitude: lat, longitude: lon })
+      : null;
+  const speed = current?.speed;
+  const speedKmh =
+    typeof speed === "number" && Number.isFinite(speed) && speed >= 0
+      ? speed * 3.6
+      : null;
+  const rawAccuracy = current?.accuracy;
+  const accuracyMeters =
+    typeof rawAccuracy === "number" &&
+    Number.isFinite(rawAccuracy) &&
+    rawAccuracy >= 0
+      ? rawAccuracy
+      : null;
   const estimatedSpeedKmh = speedKmh !== null && speedKmh > 0 ? speedKmh : 25;
+  const eta =
+    distance === null || speedKmh === null || speedKmh < 1
+      ? null
+      : Math.round((distance / speedKmh) * 60);
+  const roadFresh =
+    !!road &&
+    !!current &&
+    freshFix &&
+    tracking &&
+    now - road.timestamp < 120000 &&
+    calculateDistanceKm(current, road.origin) < 0.5;
 
-  const alertRadiusKm = (estimatedSpeedKmh * alarmMinutes) / 60;
+  async function estimateRoad() {
+    if (
+      !current ||
+      !freshFix ||
+      !tracking ||
+      !hasCoords ||
+      roadRequest.current ||
+      Date.now() - lastRoadRequest.current < 1100
+    )
+      return;
+    const origin = { latitude: current.latitude, longitude: current.longitude };
+    const controller = new AbortController();
+    roadRequest.current = controller;
+    lastRoadRequest.current = Date.now();
+    setRoadLoading(true);
+    setRoadError("");
+    setRoad(null);
+    const timeout = setTimeout(() => controller.abort(), 15000);
+    try {
+      const coordinates = `${origin.longitude.toFixed(5)},${origin.latitude.toFixed(5)};${lon.toFixed(5)},${lat.toFixed(5)}`;
+      const response = await fetch(
+        `https://routing.openstreetmap.de/routed-car/route/v1/driving/${coordinates}?overview=false&steps=false`,
+        {
+          headers: {
+            Accept: "application/json",
+            "User-Agent": "GeoAlarm/1.0 (mobile travel alarm)",
+          },
+          signal: controller.signal,
+        },
+      );
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = await response.json();
+      const route = data.routes?.[0];
+      if (
+        data.code !== "Ok" ||
+        !route ||
+        !Number.isFinite(route.distance) ||
+        !Number.isFinite(route.duration) ||
+        route.distance < 0 ||
+        route.duration < 0
+      )
+        throw new Error("No road route found");
+      if (!controller.signal.aborted)
+        setRoad({
+          km: route.distance / 1000,
+          minutes: Math.round(route.duration / 60),
+          origin,
+          timestamp: Date.now(),
+        });
+    } catch (e) {
+      setRoadError(
+        controller.signal.aborted
+          ? "Road request timed out."
+          : `Road estimate unavailable: ${e instanceof Error ? e.message : "network error"}.`,
+      );
+    } finally {
+      clearTimeout(timeout);
+      if (roadRequest.current === controller) {
+        roadRequest.current = null;
+        setRoadLoading(false);
+      }
+    }
+  }
+  const baseRadiusKm = (estimatedSpeedKmh * alarmMinutes) / 60;
+  // An early-warning cushion, capped at 1 km to limit extremely premature alarms.
+  const accuracyBufferKm = Math.min(
+    MAX_ACCURACY_BUFFER_KM,
+    (accuracyMeters ?? 0) / 1000,
+  );
+  const alertRadiusKm = baseRadiusKm + accuracyBufferKm;
 
   // Trigger the arrival warning once when entering the radius.
   useEffect(() => {
@@ -224,7 +356,8 @@ export default function ActiveJourneyScreen() {
       !tracking ||
       arrivalAlertShown ||
       distance === null ||
-      alertRadiusKm === null
+      !fix ||
+      Date.now() - fix.timestamp > MAX_FIX_AGE_MS
     ) {
       return;
     }
@@ -240,7 +373,7 @@ export default function ActiveJourneyScreen() {
 
       Alert.alert("GeoAlarm", warning);
     }
-  }, [tracking, arrivalAlertShown, distance, alertRadiusKm, displayName]);
+  }, [tracking, arrivalAlertShown, distance, alertRadiusKm, displayName, fix]);
   useEffect(() => {
     if (!alarmActive) {
       Vibration.cancel();
@@ -248,34 +381,27 @@ export default function ActiveJourneyScreen() {
     }
 
     Vibration.vibrate([0, 1000, 500, 1000], true);
+    alarmPlayer.loop = true;
+    alarmPlayer.play();
 
     return () => {
       Vibration.cancel();
+      alarmPlayer.pause();
     };
-  }, [alarmActive]);
-  async function refresh() {
+  }, [alarmActive, alarmPlayer]);
+  function changeTrackingMode(mode: TrackingMode) {
+    if (mode === trackingMode) return;
+    setTracking(false);
+    setFix(null);
+    setMessage("Switching tracking preference...");
+    setTrackingMode(mode);
+  }
+
+  function refresh() {
+    setTracking(false);
+    setFix(null);
     setMessage("Refreshing your location...");
-
-    try {
-      const permission = await Location.requestForegroundPermissionsAsync();
-
-      if (!permission.granted) {
-        setTracking(false);
-        setMessage("Allow location access to refresh your location.");
-        return;
-      }
-
-      const position = await Location.getCurrentPositionAsync({
-        accuracy: Location.Accuracy.High,
-      });
-
-      updateLocation(position);
-      setTracking(true);
-      setMessage("Your location is updating");
-    } catch (error) {
-      console.error("Location refresh error:", error);
-      setMessage("Unable to refresh location. Check location settings.");
-    }
+    setRefreshKey((value) => value + 1);
   }
 
   function endJourney() {
@@ -311,9 +437,11 @@ export default function ActiveJourneyScreen() {
         </View>
 
         <View style={s.statusPill}>
-          <View style={[s.dot, !tracking && s.pausedDot]} />
+          <View style={[s.dot, (!tracking || !freshFix) && s.pausedDot]} />
           <Text style={s.statusText}>
-            {tracking ? "Journey in progress" : "Tracking paused"}
+            {tracking && freshFix
+              ? "Journey in progress"
+              : "Waiting for location"}
           </Text>
         </View>
 
@@ -337,9 +465,39 @@ export default function ActiveJourneyScreen() {
           </Text>
         )}
 
-        <View style={s.stats}>
+        <View style={s.card}>
+          <Text style={s.cardTitle}>Tracking mode</Text>
+          <View style={{ flexDirection: "row", gap: 6 }}>
+            {TRACKING_MODES.map((mode) => (
+              <TouchableOpacity
+                key={mode.value}
+                accessibilityRole="radio"
+                accessibilityState={{ checked: trackingMode === mode.value }}
+                style={[
+                  s.modeButton,
+                  { flex: 1, padding: 8, alignItems: "center" },
+                  trackingMode === mode.value && s.modeSelected,
+                ]}
+                onPress={() => changeTrackingMode(mode.value)}
+              >
+                <Text style={s.modeTitle}>
+                  {mode.value === "gps"
+                    ? "GPS"
+                    : mode.value === "network"
+                      ? "Network"
+                      : "Auto"}
+                </Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+          <Text style={[s.bodyText, { marginTop: 8 }]}>
+            Preferred accuracy only. Android selects the location source.
+          </Text>
+        </View>
+
+        <View style={[s.stats, { marginTop: 12 }]}>
           <View style={s.statCard}>
-            <Text style={s.statLabel}>DISTANCE LEFT</Text>
+            <Text style={s.statLabel}>DIRECT DISTANCE</Text>
             <Text style={s.statValue}>
               {distance === null
                 ? "—"
@@ -351,12 +509,69 @@ export default function ActiveJourneyScreen() {
           </View>
 
           <View style={s.statCard}>
-            <Text style={s.statLabel}>ROUGH ETA</Text>
+            <Text style={s.statLabel}>DIRECT ETA</Text>
             <Text style={s.statValue}>
               {eta === null ? "—" : eta < 1 ? "< 1 min" : `${eta} min`}
             </Text>
-            <Text style={s.statHint}>Approximate only</Text>
+            <Text style={s.statHint}>
+              {eta === null ? "Waiting for movement" : "At reported speed"}
+            </Text>
           </View>
+        </View>
+
+        <View style={s.card}>
+          <Text style={s.cardTitle}>Road route estimate</Text>
+          <Text style={s.bodyText}>
+            Optional car-route distance and ETA; not a train route. Fetching
+            sends current and destination coordinates to the public OSRM server,
+            which logs requests.
+          </Text>
+          {roadFresh && road && (
+            <>
+              <View style={s.detailRow}>
+                <Text style={s.detailLabel}>Road distance</Text>
+                <Text style={s.detailValue}>{road.km.toFixed(1)} km</Text>
+              </View>
+              <View style={s.detailRow}>
+                <Text style={s.detailLabel}>Driving ETA (no live traffic)</Text>
+                <Text style={s.detailValue}>{road.minutes} min</Text>
+              </View>
+            </>
+          )}
+          {road && !roadFresh && (
+            <Text style={s.bodyText}>
+              Previous road estimate is outdated. Refresh for a new estimate.
+            </Text>
+          )}
+          {!!roadError && (
+            <Text style={[s.bodyText, { color: c.danger }]}>{roadError}</Text>
+          )}
+          <TouchableOpacity
+            style={s.secondaryButton}
+            disabled={roadLoading || distance === null}
+            onPress={estimateRoad}
+          >
+            <Text style={s.secondaryText}>
+              {roadLoading
+                ? "Calculating…"
+                : road
+                  ? "Refresh road estimate"
+                  : "Get road estimate"}
+            </Text>
+          </TouchableOpacity>
+          <Text style={[s.bodyText, { marginTop: 8 }]}>
+            OSRM · © OpenStreetMap contributors. Alarm still uses direct
+            proximity.
+          </Text>
+          <TouchableOpacity
+            onPress={() => {
+              void Linking.openURL(
+                "https://www.openstreetmap.org/fixthemap",
+              ).catch(() => {});
+            }}
+          >
+            <Text style={s.secondaryText}>Fix the map</Text>
+          </TouchableOpacity>
         </View>
 
         <View style={s.card}>
@@ -371,11 +586,15 @@ export default function ActiveJourneyScreen() {
 
             <View style={{ flex: 1 }}>
               <Text style={s.cardTitle}>Live location</Text>
-              <Text style={s.bodyText}>{message}</Text>
+              <Text style={s.bodyText}>
+                {fix && !freshFix
+                  ? "Location is stale. Waiting for a fresh update."
+                  : message}
+              </Text>
             </View>
           </View>
 
-          {current && (
+          {current && freshFix && tracking && (
             <Text style={s.coordinates}>
               Coordinates: {current.latitude.toFixed(5)},{" "}
               {current.longitude.toFixed(5)}
@@ -385,7 +604,7 @@ export default function ActiveJourneyScreen() {
           <View style={s.detailRow}>
             <Text style={s.detailLabel}>Reported speed</Text>
             <Text style={s.detailValue}>
-              {speedKmh === null
+              {!freshFix || !tracking || speedKmh === null
                 ? "Unavailable"
                 : `${speedKmh.toFixed(1)} km/h`}
             </Text>
@@ -394,12 +613,20 @@ export default function ActiveJourneyScreen() {
           <View style={s.detailRow}>
             <Text style={s.detailLabel}>Location accuracy</Text>
             <Text style={s.detailValue}>
-              {accuracyMeters === null
+              {!freshFix || !tracking || accuracyMeters === null
                 ? "Unavailable"
                 : `±${Math.round(accuracyMeters)} m`}
             </Text>
           </View>
 
+          {freshFix &&
+            tracking &&
+            (accuracyMeters === null || accuracyMeters > 1000) && (
+              <Text style={[s.bodyText, { marginTop: 10, color: c.danger }]}>
+                Location accuracy is poor or unknown. The alarm may trigger too
+                early or too late. Try GPS preferred if available.
+              </Text>
+            )}
           <TouchableOpacity style={s.secondaryButton} onPress={refresh}>
             <Text style={s.secondaryText}>Refresh location</Text>
           </TouchableOpacity>
@@ -422,14 +649,22 @@ export default function ActiveJourneyScreen() {
           <View style={s.detailRow}>
             <Text style={s.detailLabel}>Calculated radius</Text>
             <Text style={s.detailValue}>
-              {alertRadiusKm === null
-                ? "Waiting for speed"
+              {!freshFix || !tracking
+                ? "Waiting for location"
                 : alertRadiusKm < 1
                   ? `${Math.round(alertRadiusKm * 1000)} m`
                   : `${alertRadiusKm.toFixed(2)} km`}
             </Text>
           </View>
 
+          <View style={s.detailRow}>
+            <Text style={s.detailLabel}>Accuracy cushion (max 1 km)</Text>
+            <Text style={s.detailValue}>
+              {freshFix && tracking
+                ? `${Math.round(accuracyBufferKm * 1000)} m`
+                : "—"}
+            </Text>
+          </View>
           {alertMessage !== "" && (
             <View style={s.notice}>
               <Text style={s.noticeText}>{alertMessage}</Text>
@@ -441,6 +676,7 @@ export default function ActiveJourneyScreen() {
               onPress={() => {
                 setAlarmActive(false);
                 Vibration.cancel();
+                alarmPlayer.pause();
               }}
               activeOpacity={0.85}
             >
@@ -449,8 +685,9 @@ export default function ActiveJourneyScreen() {
           )}
           <View style={s.notice}>
             <Text style={s.noticeText}>
-              Radius is an estimate based on reported speed and your selected
-              alert time. No alarm or notification is active yet.
+              Radius uses reported speed (25 km/h fallback), alert time and a
+              capped accuracy cushion. Straight-line distance is not route
+              distance. Keep this screen open for foreground tracking.
             </Text>
           </View>
         </View>
@@ -642,6 +879,21 @@ function makeStyles(c: Record<string, string>) {
       marginTop: 20,
     },
     endText: { color: c.danger, fontSize: 14, fontWeight: "800" },
+    modeButton: {
+      borderRadius: 12,
+      borderWidth: 1,
+      borderColor: c.border,
+      backgroundColor: c.raised,
+      padding: 10,
+      marginTop: 8,
+    },
+    modeSelected: { borderColor: c.primary, backgroundColor: c.selected },
+    modeTitle: {
+      color: c.text,
+      fontSize: 13,
+      fontWeight: "700",
+      marginBottom: 3,
+    },
     footer: {
       color: c.muted,
       fontSize: 10,

@@ -43,7 +43,9 @@
         {
           "defaultChannel": "geoalarm-alerts"
         }
-      ]
+      ],
+      "expo-audio",
+      "expo-asset"
     ],
     "experiments": {
       "typedRoutes": true,
