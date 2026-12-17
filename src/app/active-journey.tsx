@@ -1,4 +1,4 @@
-import { useAudioPlayer } from "expo-audio";
+import { setAudioModeAsync, useAudioPlayer } from "expo-audio";
 import * as Location from "expo-location";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useEffect, useRef, useState } from "react";
@@ -16,6 +16,12 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import TravelMap from "../components/travel-map.native";
+import {
+  clearActiveJourney,
+  loadActiveJourney,
+  updateActiveJourney,
+  type ActiveJourney,
+} from "../lib/active-journey-storage";
 
 type TrackingMode = "gps" | "network" | "auto";
 const TRACKING_MODES: {
@@ -118,8 +124,12 @@ export default function ActiveJourneyScreen() {
     longitude?: string | string[];
     displayName?: string | string[];
     trackingMode?: string | string[];
+    journeyId?: string | string[];
+    alarmState?: string | string[];
   }>();
 
+  const journeyId = getParam(p.journeyId);
+  const alreadyAcknowledged = getParam(p.alarmState) === "acknowledged";
   const destination = getParam(p.destination) || "Your destination";
   const displayName = getParam(p.displayName) || destination;
   const alarmMinutes = Math.max(0, Number(getParam(p.minutes)) || 10);
@@ -156,8 +166,90 @@ export default function ActiveJourneyScreen() {
   const [tracking, setTracking] = useState(false);
   const [alarmActive, setAlarmActive] = useState(false);
   const alarmPlayer = useAudioPlayer(require("../../assets/geoalarm-tone.wav"));
-  const [arrivalAlertShown, setArrivalAlertShown] = useState(false);
-  const [alertMessage, setAlertMessage] = useState("");
+  // Re-evaluate unacknowledged alarms using a NEW location after recovery.
+  // If the user stopped the alarm earlier, do not re-arm it on resume.
+  const [arrivalAlertShown, setArrivalAlertShown] =
+    useState(alreadyAcknowledged);
+  const [alertMessage, setAlertMessage] = useState(
+    alreadyAcknowledged
+      ? "Arrival alarm was stopped earlier in this journey."
+      : "",
+  );
+  const [ending, setEnding] = useState(false);
+  const [recoveryReady, setRecoveryReady] = useState(!journeyId);
+  const endingRef = useRef(false);
+  const [recoveryError, setRecoveryError] = useState("");
+  const pendingRecoveryPatch = useRef<
+    Partial<Pick<ActiveJourney, "mode" | "alarmState">>
+  >({});
+  const patchGeneration = useRef(0);
+
+  // Keep the background audio fix that was tested successfully in Expo Go.
+  useEffect(() => {
+    setAudioModeAsync({
+      playsInSilentMode: true,
+      shouldPlayInBackground: true,
+      interruptionMode: "doNotMix",
+    }).catch((error) => console.warn("Audio configuration error:", error));
+  }, []);
+
+  function saveRecoveryPatch(
+    patch: Partial<Pick<ActiveJourney, "mode" | "alarmState">>,
+  ) {
+    if (!journeyId || endingRef.current) return;
+    pendingRecoveryPatch.current = {
+      ...pendingRecoveryPatch.current,
+      ...patch,
+    };
+    const generation = ++patchGeneration.current;
+    void updateActiveJourney(journeyId, pendingRecoveryPatch.current)
+      .then(() => {
+        if (generation === patchGeneration.current) {
+          pendingRecoveryPatch.current = {};
+          setRecoveryError("");
+        }
+      })
+      .catch((error) => {
+        console.warn("Could not update saved journey:", error);
+        if (generation === patchGeneration.current)
+          setRecoveryError(
+            "Could not save your latest journey settings. Tap Retry saving before closing the app.",
+          );
+      });
+  }
+
+  // Even if Android restores this route directly, read the persisted mode and
+  // acknowledgement before starting the GPS watcher. Never restore a stale fix.
+  useEffect(() => {
+    if (!journeyId) return;
+    let active = true;
+    setRecoveryReady(false);
+    loadActiveJourney()
+      .then((saved) => {
+        if (!active) return;
+        if (!saved || saved.id !== journeyId) {
+          setMessage("This saved journey is no longer active. Return home.");
+          return;
+        }
+        setTrackingMode(saved.mode);
+        const acknowledged = saved.alarmState === "acknowledged";
+        setArrivalAlertShown(acknowledged);
+        setAlertMessage(
+          acknowledged
+            ? "Arrival alarm was stopped earlier in this journey."
+            : "",
+        );
+        setRecoveryReady(true);
+      })
+      .catch((error) => {
+        console.warn("Could not restore journey:", error);
+        if (active)
+          setMessage("Could not restore journey. Return home and retry.");
+      });
+    return () => {
+      active = false;
+    };
+  }, [journeyId]);
 
   // A timer marks old fixes as stale even if the watcher stops receiving updates.
   useEffect(() => {
@@ -168,6 +260,7 @@ export default function ActiveJourneyScreen() {
   // Restart only the location subscription when a tracking preference changes.
   // Keep the destination, alarm state and selected alert time untouched.
   useEffect(() => {
+    if (!recoveryReady) return;
     let mounted = true;
     let sub: Location.LocationSubscription | null = null;
     setFix(null);
@@ -246,7 +339,7 @@ export default function ActiveJourneyScreen() {
       mounted = false;
       sub?.remove();
     };
-  }, [hasCoords, trackingMode, refreshKey]);
+  }, [hasCoords, trackingMode, refreshKey, recoveryReady]);
 
   const current = fix?.coords ?? null;
   const freshFix = fix !== null && now - fix.timestamp <= MAX_FIX_AGE_MS;
@@ -353,6 +446,7 @@ export default function ActiveJourneyScreen() {
   // Trigger the arrival warning once when entering the radius.
   useEffect(() => {
     if (
+      endingRef.current ||
       !tracking ||
       arrivalAlertShown ||
       distance === null ||
@@ -370,6 +464,7 @@ export default function ActiveJourneyScreen() {
       setArrivalAlertShown(true);
       setAlertMessage(warning);
       setAlarmActive(true);
+      saveRecoveryPatch({ alarmState: "ringing" });
 
       Alert.alert("GeoAlarm", warning);
     }
@@ -390,11 +485,12 @@ export default function ActiveJourneyScreen() {
     };
   }, [alarmActive, alarmPlayer]);
   function changeTrackingMode(mode: TrackingMode) {
-    if (mode === trackingMode) return;
+    if (mode === trackingMode || !recoveryReady || endingRef.current) return;
     setTracking(false);
     setFix(null);
     setMessage("Switching tracking preference...");
     setTrackingMode(mode);
+    saveRecoveryPatch({ mode });
   }
 
   function refresh() {
@@ -404,13 +500,46 @@ export default function ActiveJourneyScreen() {
     setRefreshKey((value) => value + 1);
   }
 
+  function stopAlarm() {
+    setAlarmActive(false);
+    setArrivalAlertShown(true);
+    setAlertMessage("Arrival alarm stopped.");
+    Vibration.cancel();
+    alarmPlayer.pause();
+    saveRecoveryPatch({ alarmState: "acknowledged" });
+  }
+
+  async function finishJourney() {
+    if (endingRef.current) return;
+    endingRef.current = true;
+    setEnding(true);
+    try {
+      if (journeyId) await clearActiveJourney(journeyId);
+      setAlarmActive(false);
+      Vibration.cancel();
+      alarmPlayer.pause();
+      router.replace("/");
+    } catch (error) {
+      endingRef.current = false;
+      setEnding(false);
+      console.warn("Could not end saved journey:", error);
+      Alert.alert(
+        "Could not end journey",
+        "Please try again. Your journey is still saved.",
+      );
+    }
+  }
+
   function endJourney() {
+    if (endingRef.current) return;
     Alert.alert("End journey?", "Do you want to end this journey?", [
       { text: "Keep journey", style: "cancel" },
       {
         text: "End journey",
         style: "destructive",
-        onPress: () => router.replace("/"),
+        onPress: () => {
+          void finishJourney();
+        },
       },
     ]);
   }
@@ -425,6 +554,7 @@ export default function ActiveJourneyScreen() {
         <View style={s.header}>
           <TouchableOpacity
             style={s.back}
+            disabled={ending}
             onPress={() =>
               router.canGoBack() ? router.back() : router.replace("/")
             }
@@ -673,11 +803,8 @@ export default function ActiveJourneyScreen() {
           {alarmActive && (
             <TouchableOpacity
               style={s.endButton}
-              onPress={() => {
-                setAlarmActive(false);
-                Vibration.cancel();
-                alarmPlayer.pause();
-              }}
+              disabled={ending}
+              onPress={stopAlarm}
               activeOpacity={0.85}
             >
               <Text style={s.endText}>Stop Alarm</Text>
@@ -692,12 +819,27 @@ export default function ActiveJourneyScreen() {
           </View>
         </View>
 
+        {!!recoveryError && (
+          <View style={s.card}>
+            <Text style={s.warning}>{recoveryError}</Text>
+            <TouchableOpacity
+              style={s.secondaryButton}
+              onPress={() => saveRecoveryPatch({})}
+              disabled={ending}
+            >
+              <Text style={s.secondaryText}>Retry saving</Text>
+            </TouchableOpacity>
+          </View>
+        )}
         <TouchableOpacity
           style={s.endButton}
           onPress={endJourney}
+          disabled={ending}
           activeOpacity={0.85}
         >
-          <Text style={s.endText}>End journey</Text>
+          <Text style={s.endText}>
+            {ending ? "Ending journey…" : "End journey"}
+          </Text>
         </TouchableOpacity>
 
         <Text style={s.footer}>GeoAlarm · Travel with peace of mind</Text>
